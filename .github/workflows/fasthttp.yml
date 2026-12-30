@@ -1,0 +1,109 @@
+name: fasthttp build
+on:
+  push:
+    branches: [ci-fasthttp]
+permissions:
+  contents: read
+jobs:
+  build:
+    name: ${{ matrix.variant }} ${{ matrix.sanitizer }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [before, after]
+        sanitizer: [address, coverage]
+        include:
+          - {variant: windows, sanitizer: address}
+          - {variant: examples, sanitizer: address}
+    env:
+      S: ${{ matrix.sanitizer }}
+      V: ${{ matrix.variant }}
+      OSS_FUZZ_CI: 1
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /usr/local/.ghcup /usr/local/share/powershell
+          df -h / | tail -1
+      - name: Select build.sh
+        run: |
+          B=projects/fasthttp/build.sh
+          case $V in
+            before) git show e151241db18808deaa2fd83cdeccc11b6a6def4a:$B > /tmp/b; cat /tmp/b > $B ;;
+            windows) echo 'compile_native_go_fuzzer_v2 github.com/valyala/fasthttp FuzzFSWindowsReservedPaths fuzzFSWindowsReservedPaths' > /tmp/l
+              sed -i '/^compile/d' $B; cat /tmp/l >> $B ;;
+            examples) sed -i -e '/^rm websocket/d' -e '/^compile/{/websocket/!d}' $B ;;
+          esac
+          git diff --stat e151241db18808deaa2fd83cdeccc11b6a6def4a -- projects
+          grep -c '^compile' $B
+      - name: Build image
+        run: |
+          python3 infra/helper.py build_image --pull fasthttp > /tmp/image.log 2>&1 || { tail -40 /tmp/image.log; exit 1; }
+          docker run --rm gcr.io/oss-fuzz/fasthttp bash -c 'git -C /src/fasthttp log -1 --format="fasthttp %H"; go version'
+      - name: Build fuzzers
+        run: |
+          set +e
+          python3 infra/helper.py build_fuzzers --engine libfuzzer --sanitizer $S --architecture x86_64 fasthttp > /tmp/build.log 2>&1
+          rc=$?
+          grep 'Could not find the function' /tmp/build.log
+          echo "build exit code $rc"
+          if [ $V = windows ] || [ $V = examples ]; then
+            grep -v 'renaming _test' /tmp/build.log | grep -iE 'could not find|found packages|panic:|error' | head -5
+            test $rc -ne 0; exit $?
+          fi
+          [ $rc -eq 0 ] || grep -v 'renaming _test' /tmp/build.log | tail -60
+          exit $rc
+      - name: List fuzzers
+        if: matrix.variant == 'before' || matrix.variant == 'after'
+        run: |
+          cd build/out/fasthttp
+          ls | grep '^fuzz' | grep -v '\.' | grep -v '^fuzzer' | sort | tee /tmp/fuzzers
+          echo "fuzzers $(wc -l < /tmp/fuzzers)"
+          du -sh .
+      - name: Check build
+        if: matrix.sanitizer == 'address' && (matrix.variant == 'before' || matrix.variant == 'after')
+        run: |
+          set +e
+          python3 infra/helper.py check_build --engine libfuzzer --sanitizer address --architecture x86_64 fasthttp > /tmp/check.log 2>&1
+          rc=$?
+          echo "check_build exit code $rc"
+          echo "checked $(grep -c 'performing bad build checks' /tmp/check.log)"
+          bad=$(grep -c 'BAD BUILD' /tmp/check.log)
+          echo "bad $bad"
+          [ $rc -eq 0 ] && [ $bad -eq 0 ]
+      - name: Run fuzzers
+        if: matrix.sanitizer == 'address' && matrix.variant == 'after'
+        run: |
+          mkdir -p /tmp/r
+          one() {
+            docker run --rm --shm-size=2g -v $PWD/build/out/fasthttp:/out:ro -e FUZZING_ENGINE=libfuzzer -e SANITIZER=address -e RUN_FUZZER_MODE=interactive -e FUZZING_LANGUAGE=go \
+              gcr.io/oss-fuzz-base/base-runner:ubuntu-24-04 bash -c "mkdir /tmp/o && cp /out/$1 /out/llvm-symbolizer /tmp/o/ && OUT=/tmp/o run_fuzzer $1 -max_total_time=60 -timeout=25 -rss_limit_mb=2560 -print_final_stats=1" > /tmp/r/$1.log 2>&1
+            echo $? > /tmp/r/$1.rc
+          }
+          export -f one
+          xargs -P 4 -I{} bash -c 'one {}' < /tmp/fuzzers
+          pass=$(cat /tmp/r/*.rc | grep -c '^0$' || true); all=$(wc -l < /tmp/fuzzers)
+          echo "ran $all pass $pass fail $((all-pass))"
+          echo "lowest number of runs $(grep -ah 'stat::number_of_executed_units' /tmp/r/*.log | awk '{print $2}' | sort -n | head -1)"
+          echo "highest memory in MB $(grep -ah 'stat::peak_rss_mb' /tmp/r/*.log | awk '{print $2}' | sort -n | tail -1)"
+          [ $pass -eq $all ]
+      - name: Run coverage
+        if: matrix.sanitizer == 'coverage' && (matrix.variant == 'before' || matrix.variant == 'after')
+        run: |
+          set +e
+          for f in $(cat /tmp/fuzzers); do
+            d=build/corpus/fasthttp/$f; mkdir -p $d
+            for i in 1 2 3 4 5 6 7 8; do python3 -c "import random,sys; r=random.Random($i); sys.stdout.buffer.write(bytes(r.choices(b'aZ09-_: /?=&;%.\r\n\x01\x00\x80', k=40*$i)))" > $d/$i; done
+          done
+          python3 infra/helper.py coverage --no-corpus-download --no-serve fasthttp > /tmp/cov.log 2>&1
+          rc=$?
+          echo "coverage exit code $rc"
+          bad=$(grep -c 'Error occured while running' /tmp/cov.log)
+          stats=$(sudo find build/out/fasthttp/fuzzer_stats -name 'fuzz*.json' -size +0 | wc -l)
+          echo "targets with coverage stats $stats of $(wc -l < /tmp/fuzzers), run errors $bad"
+          [ $rc -eq 0 ] && [ $bad -eq 0 ] && [ $stats -eq $(wc -l < /tmp/fuzzers) ]
