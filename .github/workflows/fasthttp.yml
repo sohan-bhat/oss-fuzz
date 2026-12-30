@@ -64,7 +64,7 @@ jobs:
           cd build/out/fasthttp
           ls | grep '^fuzz' | grep -v '\.' | grep -v '^fuzzer' | sort | tee /tmp/fuzzers
           echo "fuzzers $(wc -l < /tmp/fuzzers)"
-          du -sh .
+          sudo du -sh .
       - name: Check build
         if: matrix.sanitizer == 'address' && (matrix.variant == 'before' || matrix.variant == 'after')
         run: |
